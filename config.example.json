@@ -53,7 +53,7 @@
     "min_notional_per_trade": 1,
     "max_notional_per_trade": 0,
     "daily_max_notional": 0,
-    "max_slippage_cents": 0,
+    "max_slippage_cents": 5,
     "order_type": "FAK",
     "copy_sells": true
   },

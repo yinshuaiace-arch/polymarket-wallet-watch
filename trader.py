@@ -268,11 +268,8 @@ class LiveTrader:
                 if bal is None:
                     bal = resp.get("balanceAllowance") or resp.get("available")
                 if bal is not None:
-                    # Often returned in micro-USDC (6 decimals)
-                    v = float(bal)
-                    if v > 1_000_000:
-                        v = v / 1_000_000.0
-                    return v
+                    # CLOB returns USDC in 6-decimal atomic units
+                    return float(bal) / 1_000_000.0
         except Exception as e:  # noqa: BLE001
             log.warning("collateral fetch failed: %s", e)
         return None
@@ -455,6 +452,13 @@ class LiveTrader:
                 continue
             n = float(row.get("copy_notional") or 0)
             if n <= 0:
+                continue
+            side = str(row.get("side") or "BUY").upper()
+            if side == "SELL":
+                spent = max(0.0, spent - n)
+                w = str(row.get("wallet") or "").lower()
+                if w:
+                    by_w[w] = max(0.0, by_w.get(w, 0.0) - n)
                 continue
             spent += n
             w = str(row.get("wallet") or "").lower()
@@ -785,39 +789,56 @@ class LiveTrader:
 
     @staticmethod
     def _interpret_order_response(resp: Any, requested: float) -> tuple[bool, str, float]:
-        """Return (ok, error, filled_notional). Reject clear failures; else assume request."""
+        """Return (ok, error, filled_notional). Prefer explicit fill evidence."""
         if resp is None:
             return False, "empty_order_response", 0.0
         if isinstance(resp, str):
             low = resp.lower()
             if any(k in low for k in ("error", "reject", "fail", "insufficient")):
                 return False, resp[:200], 0.0
-            return True, "", requested
+            # Bare string without error — treat as opaque success only if non-empty id-like
+            if len(resp) >= 8:
+                return True, "", requested
+            return False, f"opaque_response:{resp[:80]}", 0.0
         if not isinstance(resp, dict):
-            return True, "", requested
+            return False, f"unexpected_response_type={type(resp).__name__}", 0.0
 
         err = resp.get("error") or resp.get("errorMsg") or resp.get("message")
-        if err and str(resp.get("success")).lower() in ("false", "0"):
-            return False, str(err)[:200], 0.0
+        if resp.get("success") is False or str(resp.get("success")).lower() in ("false", "0"):
+            return False, str(err or "success=false")[:200], 0.0
+        if err and str(resp.get("success")).lower() not in ("true", "1"):
+            # error field present without explicit success
+            low = str(err).lower()
+            if any(k in low for k in ("error", "reject", "fail", "insufficient", "invalid")):
+                return False, str(err)[:200], 0.0
+
         status = str(resp.get("status") or resp.get("orderStatus") or resp.get("state") or "").lower()
         if status in ("rejected", "canceled", "cancelled", "failed", "unmatched"):
             return False, f"order_status={status}", 0.0
-        if resp.get("success") is False:
-            return False, str(err or "success=false")[:200], 0.0
 
-        # Prefer explicit filled size if present
+        def _as_units(raw: float) -> float:
+            # Some CLOB fields are 6-decimal atomic; if absurdly large vs request, scale down.
+            if raw > max(requested * 50, 1000):
+                return raw / 1_000_000.0
+            return raw
+
         for k in ("takingAmount", "makingAmount", "filledAmount", "size_matched", "matched"):
             if resp.get(k) is not None:
                 try:
-                    filled = float(resp[k])
+                    filled = _as_units(float(resp[k]))
                     if filled <= 0:
                         return False, f"zero_fill_{k}", 0.0
-                    # takingAmount often in USDC for BUY
-                    if k in ("takingAmount", "filledAmount") and filled <= requested * 1.25:
-                        return True, "", round(min(filled, requested), 2)
+                    if k in ("takingAmount", "filledAmount", "makingAmount"):
+                        return True, "", round(min(filled, requested * 1.25), 2)
                 except (TypeError, ValueError):
                     pass
-        return True, "", requested
+
+        if status in ("matched", "filled", "confirmed", "mined"):
+            return True, "", requested
+        # Accept order id / hash as likely accepted FAK without detailed fill breakdown
+        if resp.get("orderID") or resp.get("orderId") or resp.get("id") or resp.get("transactionHash"):
+            return True, "", requested
+        return False, "no_fill_evidence", 0.0
 
     def copy_buy(
         self,
@@ -989,15 +1010,13 @@ class LiveTrader:
                 error="missing_token_id",
             )
         want = max(0.0, float(leader_size) * self.copy_ratio)
-        if self.size_mode != "leader":
-            # Bankroll sizing: exit our whole position when leader sells this token
-            want = float("inf")
+        # Always cap by what we hold; never force full exit on a partial leader sell.
         if self.dry_run or not self.enabled:
-            shares = want if want != float("inf") else max(0.0, float(leader_size))
-            our_size = shares  # dry-run assumes we hold what we'd sell
+            shares = want
+            our_size = want
         else:
             our_size = self._our_token_size(token_id)
-            shares = min(our_size, want) if want != float("inf") else our_size
+            shares = min(our_size, want)
         if shares < 0.01:
             return TradeResult(
                 ok=False,

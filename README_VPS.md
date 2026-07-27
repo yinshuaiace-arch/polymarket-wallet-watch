@@ -43,13 +43,13 @@ python3 daily_rotate.py --daemon
 
 ```bash
 sudo ./deploy/install.sh /opt/polymarket-wallet-watch ubuntu
+# 填好 /opt/.../.env 后：
 sudo systemctl enable --now polymarket-signal.service
-sudo systemctl start polymarket-rotate.service
-cat /opt/polymarket-wallet-watch/state/active_wallets.json
+journalctl -u polymarket-signal -f
 ```
 
-- **推荐**：`polymarket-signal.service`（daemon：轮换 + 秒级信号/跟单）
-- **可选备份**：`polymarket-rotate.timer` 每 6h 跑一次 `--once`（与 daemon 二选一即可）
+- **只用** `polymarket-signal.service`（daemon：轮换 + 秒级跟单）
+- **不要**同时开 `polymarket-rotate.timer`（会并发写状态）
 
 ## 产出
 

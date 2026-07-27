@@ -12,17 +12,20 @@ sudo mkdir -p "$DEST"
 sudo rsync -a --delete \
   --exclude 'state/' \
   --exclude 'out/' \
+  --exclude '.env' \
   --exclude '.git/' \
   --exclude '__pycache__/' \
+  --exclude '.venv/' \
   "$ROOT/" "$DEST/"
 
 sudo mkdir -p "$DEST/state" "$DEST/out"
 if [[ ! -f "$DEST/config.json" ]]; then
   sudo cp "$DEST/config.example.json" "$DEST/config.json"
 fi
-if [[ ! -f "$DEST/.env" && -f "$DEST/.env.example" ]]; then
+if [[ ! -f "$DEST/.env" ]]; then
   sudo cp "$DEST/.env.example" "$DEST/.env"
-  echo "Created $DEST/.env — fill POLY_PRIVATE_KEY / POLY_FUNDER_ADDRESS before live trading"
+  echo "Created $DEST/.env from example — MUST fill real keys before live"
+  echo "Do not start live until POLY_PRIVATE_KEY / POLY_FUNDER_ADDRESS / POLY_LIVE_CONFIRM are set"
 fi
 
 # venv + deps

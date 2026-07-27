@@ -125,7 +125,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "min_notional_per_trade": 1,
         "max_notional_per_trade": 0,
         "daily_max_notional": 0,
-        "max_slippage_cents": 0,
+        "max_slippage_cents": 5,
         "order_type": "FAK",
         "copy_sells": True,
     },
@@ -1035,6 +1035,12 @@ def poll_signals_once(
                 log.warning("signal poll failed: %s", e)
 
     by_wallet = {row["wallet"].lower(): trades for row, trades in fetched}
+    # Live with trader disabled (warm/confirm fail): do NOT consume seen keys
+    # or we permanently miss those fills after recovery.
+    trading_on = bool((cfg.get("trading") or {}).get("enabled"))
+    defer_seen = trading_on and trader is None
+    pending_seen: list[str] = []
+
     for row in active:
         trades = by_wallet.get(row["wallet"].lower()) or []
         wallet = row["wallet"]
@@ -1052,8 +1058,6 @@ def poll_signals_once(
             key = trade_key(wallet, t)
             if key in seen:
                 continue
-            seen[key] = None
-            n_new += 1
             token_id = str(t.get("asset") or "")
             sig = {
                 "ts": datetime.now(tz=timezone.utc).isoformat(),
@@ -1072,6 +1076,7 @@ def poll_signals_once(
                 "profile": row.get("profile"),
             }
             append_jsonl(signals_path, sig)
+            n_new += 1
             log.info(
                 "SIGNAL %s %s $%.0f @ %.3f | %s | %s",
                 row.get("name"),
@@ -1082,6 +1087,8 @@ def poll_signals_once(
                 (t.get("title") or "")[:60],
             )
 
+            copy_done = False
+            copy_ok = False
             if trader is not None and side == "BUY":
                 result = trader.copy_buy(
                     token_id=token_id,
@@ -1089,6 +1096,13 @@ def poll_signals_once(
                     leader_notional=notional,
                     title=str(t.get("title") or ""),
                     wallet=wallet,
+                )
+                copy_done = True
+                err = str(result.error or "")
+                # permanent skips should consume seen; transient (network/reject) retry
+                copy_ok = bool(result.ok) or err in (
+                    "notional_below_min_or_budget_cap",
+                    "missing_token_id",
                 )
                 fill = {
                     **sig,
@@ -1114,6 +1128,12 @@ def poll_signals_once(
                     title=str(t.get("title") or ""),
                     wallet=wallet,
                 )
+                copy_done = True
+                err = str(result.error or "")
+                copy_ok = bool(result.ok) or err in (
+                    "no_position_or_dust",
+                    "missing_token_id",
+                )
                 fill = {
                     **sig,
                     "copy_ok": result.ok,
@@ -1131,7 +1151,17 @@ def poll_signals_once(
                 if not result.ok:
                     log.warning("copy sell failed: %s", result.error)
 
-    if n_new:
+            if defer_seen:
+                log.warning("defer seen (trader offline): %s %s", row.get("name"), side)
+                continue
+            if copy_done and not copy_ok:
+                log.warning("defer seen after failed copy: %s", key[:48])
+                continue
+            # signal-only, or copy settled (ok / permanent skip)
+            seen[key] = None
+            pending_seen.append(key)
+
+    if pending_seen:
         save_seen(ROOT / cfg["seen_path"], seen)
     return n_new
 
