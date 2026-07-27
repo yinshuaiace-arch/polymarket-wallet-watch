@@ -1,0 +1,17 @@
+[Unit]
+Description=Polymarket active-wallet BUY signal poller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/polymarket-wallet-watch
+ExecStart=/opt/polymarket-wallet-watch/.venv/bin/python /opt/polymarket-wallet-watch/daily_rotate.py --daemon --config /opt/polymarket-wallet-watch/config.json
+Restart=always
+RestartSec=20
+User=ubuntu
+Group=ubuntu
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

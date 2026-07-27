@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Polymarket wallet rotation every 6 hours
+
+[Timer]
+OnBootSec=5m
+OnUnitActiveSec=6h
+Persistent=true
+Unit=polymarket-rotate.service
+
+[Install]
+WantedBy=timers.target

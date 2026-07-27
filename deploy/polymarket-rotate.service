@@ -1,0 +1,15 @@
+[Unit]
+Description=Polymarket daily top-3 wallet rotation
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/polymarket-wallet-watch
+ExecStart=/opt/polymarket-wallet-watch/.venv/bin/python /opt/polymarket-wallet-watch/daily_rotate.py --once --config /opt/polymarket-wallet-watch/config.json
+User=ubuntu
+Group=ubuntu
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
