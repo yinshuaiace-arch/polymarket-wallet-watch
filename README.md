@@ -11,7 +11,8 @@ python3 watch_wallets.py --loop 300
 
 ## VPS 跟单集合轮换 + 实盘跟单
 
-见 [README_VPS.md](./README_VPS.md) 与 **[README_LIVE.md](./README_LIVE.md)**。
+- Linux：见 [README_VPS.md](./README_VPS.md) 与 [README_LIVE.md](./README_LIVE.md)  
+- **Windows VPS**：见 **[README_WINDOWS.md](./README_WINDOWS.md)**
 
 ```bash
 python3 daily_rotate.py --once          # 立即重建跟单集合（全优先跟，不足5用可跟补）
