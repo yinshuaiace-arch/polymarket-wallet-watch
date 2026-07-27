@@ -76,10 +76,14 @@ class LiveTrader:
         self.size_mode = str(trading_cfg.get("size_mode") or "bankroll").lower()
         self.max_notional = float(trading_cfg.get("max_notional_per_trade") or 0)
         self.min_notional = float(trading_cfg.get("min_notional_per_trade", 1))
-        self.max_slippage = float(trading_cfg.get("max_slippage_cents", 0)) / 100.0
+        self.max_slippage = float(trading_cfg.get("max_slippage_cents", 3)) / 100.0
         self.order_type_name = str(trading_cfg.get("order_type", "FAK")).upper()
         self.daily_max_notional = float(trading_cfg.get("daily_max_notional") or 0)
         self.require_live_confirm = bool(trading_cfg.get("require_live_confirm", True))
+        # Skip BUY if best ask > leader_price + slippage (stale signal protection)
+        self.check_book = bool(trading_cfg.get("check_book", True))
+        # If book fetch fails: False=still allow order (price_cap only); True=skip
+        self.require_book = bool(trading_cfg.get("require_book", False))
 
         # Bankroll + compound sizing
         self.bankroll_base = float(trading_cfg.get("bankroll", 100))
@@ -749,18 +753,120 @@ class LiveTrader:
         return round(capped, 2), wallet_budget, wallet_left
 
     def _price_cap(self, leader_price: float) -> float:
-        """BUY limit price. max_slippage<=0 → no artificial cap (up to 0.99)."""
-        if self.max_slippage <= 0:
-            return 0.99
-        cap = min(0.99, max(0.01, leader_price + self.max_slippage))
+        """BUY limit price. Uses leader + slippage (cents); floor 1¢ slip if unset."""
+        slip = self.max_slippage if self.max_slippage > 0 else 0.03
+        cap = min(0.99, max(0.01, leader_price + slip))
         return round(cap, 4)
 
     def _price_floor(self, leader_price: float) -> float:
-        """SELL limit price. max_slippage<=0 → no artificial floor (down to 0.01)."""
-        if self.max_slippage <= 0:
-            return 0.01
-        floor = max(0.01, min(0.99, leader_price - self.max_slippage))
+        """SELL limit price."""
+        slip = self.max_slippage if self.max_slippage > 0 else 0.03
+        floor = max(0.01, min(0.99, leader_price - slip))
         return round(floor, 4)
+
+    def _best_ask(self, token_id: str, client: Any | None = None) -> float | None:
+        """Lowest ask we would pay to BUY. None if unavailable."""
+        try:
+            c = client
+            if c is None:
+                # Public book works with a throwaway client
+                from py_clob_client_v2 import ClobClient
+
+                c = ClobClient(
+                    host=os.getenv("CLOB_HOST", "https://clob.polymarket.com"),
+                    chain_id=int(os.getenv("CHAIN_ID", "137")),
+                    key="0x" + "11" * 32,
+                )
+            book = c.get_order_book(str(token_id))
+            asks = None
+            if isinstance(book, dict):
+                asks = book.get("asks")
+            else:
+                asks = getattr(book, "asks", None)
+            if asks:
+                prices = []
+                for a in asks:
+                    try:
+                        prices.append(float(a["price"] if isinstance(a, dict) else a.price))
+                    except Exception:
+                        continue
+                if prices:
+                    return min(prices)
+            # Fallback: get_price(SELL) == best ask on this API
+            px = c.get_price(str(token_id), "SELL")
+            if isinstance(px, dict) and px.get("price") is not None:
+                return float(px["price"])
+            if px is not None:
+                return float(px)
+        except Exception as e:  # noqa: BLE001
+            log.warning("best_ask fetch failed: %s", e)
+        return None
+
+    def _best_bid(self, token_id: str, client: Any | None = None) -> float | None:
+        """Highest bid we would hit to SELL. None if unavailable."""
+        try:
+            c = client
+            if c is None:
+                from py_clob_client_v2 import ClobClient
+
+                c = ClobClient(
+                    host=os.getenv("CLOB_HOST", "https://clob.polymarket.com"),
+                    chain_id=int(os.getenv("CHAIN_ID", "137")),
+                    key="0x" + "11" * 32,
+                )
+            book = c.get_order_book(str(token_id))
+            bids = None
+            if isinstance(book, dict):
+                bids = book.get("bids")
+            else:
+                bids = getattr(book, "bids", None)
+            if bids:
+                prices = []
+                for b in bids:
+                    try:
+                        prices.append(float(b["price"] if isinstance(b, dict) else b.price))
+                    except Exception:
+                        continue
+                if prices:
+                    return max(prices)
+            px = c.get_price(str(token_id), "BUY")
+            if isinstance(px, dict) and px.get("price") is not None:
+                return float(px["price"])
+            if px is not None:
+                return float(px)
+        except Exception as e:  # noqa: BLE001
+            log.warning("best_bid fetch failed: %s", e)
+        return None
+
+    def _ask_ok(self, token_id: str, leader_price: float, client: Any | None = None) -> tuple[bool, str, float | None]:
+        """Return (ok, error, ask). ok=False means skip this BUY."""
+        if not self.check_book:
+            return True, "", None
+        ask = self._best_ask(token_id, client)
+        if ask is None:
+            if self.require_book:
+                return False, "book_unavailable", None
+            return True, "", None
+        slip = self.max_slippage if self.max_slippage > 0 else 0.03
+        limit = float(leader_price) + slip
+        if ask > limit + 1e-9:
+            return False, f"ask_above_slippage ask={ask:.4f} limit={limit:.4f}", ask
+        return True, "", ask
+
+    def _bid_ok(self, token_id: str, leader_price: float, client: Any | None = None) -> tuple[bool, str, float | None]:
+        """Return (ok, error, bid). ok=False means skip this SELL."""
+        if not self.check_book:
+            return True, "", None
+        bid = self._best_bid(token_id, client)
+        if bid is None:
+            if self.require_book:
+                return False, "book_unavailable", None
+            return True, "", None
+        slip = self.max_slippage if self.max_slippage > 0 else 0.03
+        floor = float(leader_price) - slip
+        if bid < floor - 1e-9:
+            return False, f"bid_below_slippage bid={bid:.4f} floor={floor:.4f}", bid
+        return True, "", bid
 
     def _commit_spend(self, notional: float, wallet: str | None, *, persist: bool) -> None:
         """Adjust spend counters. Pass negative notional to credit sells."""
@@ -875,6 +981,26 @@ class LiveTrader:
                 wallet_remaining=w_left,
             )
 
+        book_ok, book_err, ask = self._ask_ok(token_id, leader_price)
+        if not book_ok:
+            log.info(
+                "SKIP BUY %s | %s | %s",
+                book_err,
+                token_id[:12],
+                title[:50],
+            )
+            return TradeResult(
+                ok=False,
+                dry_run=self.dry_run,
+                notional=notional,
+                token_id=token_id,
+                price_cap=price_cap,
+                error=book_err,
+                response={"ask": ask, "leader_price": leader_price},
+                wallet_budget=w_budget,
+                wallet_remaining=w_left,
+            )
+
         if self.dry_run or not self.enabled:
             # Simulate caps (wallet + daily) without persisting live spend
             self._commit_spend(notional, wallet, persist=False)
@@ -919,6 +1045,21 @@ class LiveTrader:
             )
 
             client = self.build_client()
+            # Re-check book immediately before posting (signal may have aged)
+            book_ok, book_err, ask = self._ask_ok(token_id, leader_price, client)
+            if not book_ok:
+                log.info("SKIP LIVE BUY %s | %s", book_err, title[:50])
+                return TradeResult(
+                    ok=False,
+                    dry_run=False,
+                    notional=notional,
+                    token_id=token_id,
+                    price_cap=price_cap,
+                    error=book_err,
+                    response={"ask": ask, "leader_price": leader_price},
+                    wallet_budget=w_budget,
+                    wallet_remaining=w_left,
+                )
             try:
                 tick = client.get_tick_size(token_id)
             except Exception:
@@ -1029,6 +1170,20 @@ class LiveTrader:
             )
         notional_est = round(shares * float(leader_price), 2)
 
+        book_ok, book_err, bid = self._bid_ok(token_id, leader_price)
+        if not book_ok:
+            log.info("SKIP SELL %s | %s | %s", book_err, token_id[:12], title[:50])
+            return TradeResult(
+                ok=False,
+                dry_run=self.dry_run,
+                notional=notional_est,
+                token_id=token_id,
+                price_cap=price_floor,
+                error=book_err,
+                response={"bid": bid, "leader_price": leader_price},
+                wallet_remaining=our_size,
+            )
+
         if self.dry_run or not self.enabled:
             # Credit simulated spend so subsequent dry buys see freed capital
             self._commit_spend(-notional_est, wallet, persist=False)
@@ -1070,6 +1225,19 @@ class LiveTrader:
             )
 
             client = self.build_client()
+            book_ok, book_err, bid = self._bid_ok(token_id, leader_price, client)
+            if not book_ok:
+                log.info("SKIP LIVE SELL %s | %s", book_err, title[:50])
+                return TradeResult(
+                    ok=False,
+                    dry_run=False,
+                    notional=notional_est,
+                    token_id=token_id,
+                    price_cap=price_floor,
+                    error=book_err,
+                    response={"bid": bid, "leader_price": leader_price},
+                    wallet_remaining=our_size,
+                )
             try:
                 tick = client.get_tick_size(token_id)
             except Exception:

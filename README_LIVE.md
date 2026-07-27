@@ -45,8 +45,12 @@ cp .env.example .env
 | `max_notional_pct` | 单笔 ≈ bankroll × 10%（约 $10） |
 | `wallet_budget_cap` | 按跟单钱包拆份额 |
 | `per_wallet_max_pct` | 单钱包最多占可部署资金 40% |
-| `copy_sells` | 对方卖 → 平掉我们该 token 全部仓位 |
-| `require_live_confirm` | 还必须 `.env` 里 `POLY_LIVE_CONFIRM=YES` |
+| `max_slippage_cents` | 买/卖相对对方价容差（默认 **3¢**） |
+| `check_book` | **`true`**=下单前读盘口；ask 高于对方价+滑点则跳过买入 |
+| `require_book` | `true` 时盘口拉取失败也跳过；默认 `false`（失败则仍用限价尝试） |
+| `signal_min_notional` | 对方单笔门槛（默认 **100**） |
+| `max_notional_pct` | 单笔 ≈ bankroll × **5%**（约 $5） |
+| `reserve_pct` | 预留 **15%** 现金 |
 
 **100U 动态开仓**：对方成交只当信号；买入金额 = `min(单笔上限, 该钱包剩余份额, 总剩余可部署, 账户 USDC)`，与对方下单金额无关。
 

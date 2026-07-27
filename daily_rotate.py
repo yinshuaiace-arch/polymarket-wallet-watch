@@ -71,7 +71,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "run_hour_utc": 1,
     "signal_poll_seconds": 2,
     "signal_trade_limit": 25,
-    "signal_min_notional": 1,
+    "signal_min_notional": 100,
     "state_path": "state/active_wallets.json",
     "history_path": "state/rotation_history.jsonl",
     "signals_path": "out/signals.jsonl",
@@ -108,10 +108,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "bankroll_min": 0,
         "bankroll_max": 0,
         "size_mode": "bankroll",
-        "max_notional_pct": 0.10,
+        "max_notional_pct": 0.05,
         "daily_max_pct": 0,
         "compound_refresh_seconds": 300,
-        "reserve_pct": 0.10,
+        "reserve_pct": 0.15,
         "dynamic_sizing": True,
         "wallet_budget_cap": True,
         "primary_weight": 1.6,
@@ -125,7 +125,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "min_notional_per_trade": 1,
         "max_notional_per_trade": 0,
         "daily_max_notional": 0,
-        "max_slippage_cents": 5,
+        "max_slippage_cents": 3,
+        "check_book": True,
+        "require_book": False,
         "order_type": "FAK",
         "copy_sells": True,
     },
@@ -1100,7 +1102,7 @@ def poll_signals_once(
                 copy_done = True
                 err = str(result.error or "")
                 # permanent skips should consume seen; transient (network/reject) retry
-                copy_ok = bool(result.ok) or err in (
+                copy_ok = bool(result.ok) or err.startswith("ask_above_slippage") or err in (
                     "notional_below_min_or_budget_cap",
                     "missing_token_id",
                 )
@@ -1130,7 +1132,7 @@ def poll_signals_once(
                 )
                 copy_done = True
                 err = str(result.error or "")
-                copy_ok = bool(result.ok) or err in (
+                copy_ok = bool(result.ok) or err.startswith("bid_below_slippage") or err in (
                     "no_position_or_dust",
                     "missing_token_id",
                 )
