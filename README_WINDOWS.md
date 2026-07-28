@@ -36,7 +36,8 @@ POLY_SIGNATURE_TYPE=3
 POLY_LIVE_CONFIRM=YES
 ```
 
-- 网页账户签名类型一般是 `3`
+- 网页账户签名类型：币安/MetaMask 等浏览器钱包用 **`3`**（deposit wallet）  
+- 若下单报 `maker address not allowed / deposit wallet flow`：改 `POLY_SIGNATURE_TYPE=3`，并先在网页下一笔小单激活  
 - `config.json` 已是 `dry_run=false`；没有 `POLY_LIVE_CONFIRM=YES` 仍不会真下单
 - **不要**把 `.env` 提交到 Git
 

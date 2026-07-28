@@ -217,6 +217,10 @@ class LiveTrader:
         self._last_equity_refresh = 0.0
         self._last_equity: float | None = None
         self._equity_source = "config"
+        self._cash_cache: float | None = None
+        self._cash_cache_src = ""
+        self._cash_cache_at = 0.0
+        self._cash_cache_ttl = float(trading_cfg.get("cash_cache_seconds", 60))
 
         self.reserve_pct = float(
             trading_cfg["reserve_pct"]
@@ -304,7 +308,8 @@ class LiveTrader:
         used = self._spent_day + (self._sim_spent_day if self.dry_run else 0.0)
         budget_left = max(0.0, self.deployable - used)
         if not self.dry_run and self.enabled:
-            cash = self._fetch_collateral_balance()
+            # Use cached cash — never block the signal loop on RPC every trade
+            cash = self._fetch_collateral_balance(use_cache=True)
             if cash is not None:
                 reserve = self.bankroll * self.reserve_pct if self.reserve_pct > 0 else 0.0
                 cash_left = max(0.0, float(cash) - reserve)
@@ -425,13 +430,23 @@ class LiveTrader:
             )
         return pusd, usdce
 
-    def _fetch_cash_balance(self) -> tuple[float | None, str]:
+    def _fetch_cash_balance(self, *, use_cache: bool = False) -> tuple[float | None, str]:
         """Best-effort tradable cash: max(CLOB pUSD, on-chain pUSD).
 
         CLOB V2 collateral is pUSD. Public /value ignores cash. CLOB
         balance-allowance can stay at $0 after deposit even when on-chain
         pUSD is correct — prefer the larger reliable reading.
         """
+        import time as _time
+
+        now = _time.time()
+        if (
+            use_cache
+            and self._cash_cache is not None
+            and now - self._cash_cache_at < self._cash_cache_ttl
+        ):
+            return self._cash_cache, self._cash_cache_src or "cache"
+
         clob = self._fetch_clob_collateral()
         pusd, usdce = self._fetch_onchain_cash()
 
@@ -455,6 +470,9 @@ class LiveTrader:
         if len(candidates) > 1:
             other = [f"{s}=${v:.2f}" for v, s in candidates]
             log.info("cash sources %s -> using %s=$%.2f", ", ".join(other), best_src, best_val)
+        self._cash_cache = best_val
+        self._cash_cache_src = best_src
+        self._cash_cache_at = now
         return best_val, best_src
 
     def diagnose_balances(self) -> dict[str, Any]:
@@ -481,9 +499,9 @@ class LiveTrader:
         log.info("balance diagnose: %s", json.dumps(report, ensure_ascii=False))
         return report
 
-    def _fetch_collateral_balance(self) -> float | None:
+    def _fetch_collateral_balance(self, use_cache: bool = False) -> float | None:
         """Compat alias: resolved cash (CLOB and/or on-chain pUSD)."""
-        cash, _src = self._fetch_cash_balance()
+        cash, _src = self._fetch_cash_balance(use_cache=use_cache)
         return cash
 
     def refresh_bankroll(self, force: bool = False) -> float:
@@ -897,34 +915,41 @@ class LiveTrader:
         if not pk.startswith("0x"):
             pk = "0x" + pk
 
-        funder = os.getenv("POLY_FUNDER_ADDRESS") or os.getenv("FUNDER") or ""
+        funder = _funder_address()
+        # Browser-wallet / Binance / MetaMask 新账户：官方要求 deposit wallet + POLY_1271(=3)
+        # 旧 Magic/Safe 账户才是 1/2。默认 3；若你确认是 Safe 再改回 2。
         sig_type = int(os.getenv("POLY_SIGNATURE_TYPE", "3"))
         host = os.getenv("CLOB_HOST", "https://clob.polymarket.com")
         chain_id = int(os.getenv("CHAIN_ID", "137"))
 
-        kwargs: dict[str, Any] = {
-            "host": host,
-            "key": pk,
-            "chain_id": chain_id,
-            "signature_type": sig_type,
-        }
-        if funder:
-            kwargs["funder"] = funder
-
-        client = ClobClient(**kwargs)
+        if not funder:
+            raise RuntimeError(
+                "缺少 POLY_FUNDER_ADDRESS（网页 Profile 的 proxy/deposit 钱包地址）"
+            )
 
         api_key = os.getenv("POLY_API_KEY") or os.getenv("CLOB_API_KEY")
         api_secret = os.getenv("POLY_API_SECRET") or os.getenv("CLOB_SECRET")
         api_pass = os.getenv("POLY_API_PASSPHRASE") or os.getenv("CLOB_PASS_PHRASE")
 
+        # Critical: derive L2 API key with a bare EOA client first, then attach
+        # signature_type+funder. Deriving while already typed breaks browser wallets.
         if api_key and api_secret and api_pass:
-            client.set_api_creds(
-                ApiCreds(api_key=api_key, api_secret=api_secret, api_passphrase=api_pass)
-            )
+            creds = ApiCreds(api_key=api_key, api_secret=api_secret, api_passphrase=api_pass)
+            log.info("using CLOB API creds from .env")
         else:
-            creds = client.create_or_derive_api_key()
-            client.set_api_creds(creds)
-            log.info("derived CLOB API creds from private key")
+            bare = ClobClient(host=host, key=pk, chain_id=chain_id)
+            creds = bare.create_or_derive_api_key()
+            log.info("derived CLOB API creds from EOA (two-step auth)")
+
+        client = ClobClient(
+            host=host,
+            key=pk,
+            chain_id=chain_id,
+            creds=creds,
+            signature_type=sig_type,
+            funder=funder,
+        )
+        client.set_api_creds(creds)
 
         self._client = client
         log.info(
@@ -935,8 +960,35 @@ class LiveTrader:
             (funder[:10] + "...") if funder else "(none)",
             self.bankroll,
         )
+        if sig_type in (0, 1, 2):
+            log.warning(
+                "sig_type=%s: if orders fail with 'maker address not allowed / deposit wallet flow', "
+                "set POLY_SIGNATURE_TYPE=3 and place one small trade on the Polymarket website first",
+                sig_type,
+            )
         return client
 
+    @staticmethod
+    def _format_order_error(exc: BaseException) -> str:
+        msg = str(exc)
+        low = msg.lower()
+        if "deposit wallet flow" in low or "maker address not allowed" in low:
+            return (
+                "maker_not_allowed_use_deposit_wallet: "
+                "改 .env 为 POLY_SIGNATURE_TYPE=3（币安/浏览器钱包），"
+                "POLY_FUNDER_ADDRESS=Profile地址；先在网页下一笔小单激活钱包；然后重启 daemon"
+            )
+        if "signer address has to be the address of the api key" in low:
+            return (
+                "signer_api_key_mismatch: 删掉 .env 里 POLY_API_* 让程序重新 derive；"
+                "并确认 POLY_SIGNATURE_TYPE=3 + 正确 funder；必要时先网页下一笔小单"
+            )
+        if "not enough balance" in low or "allowance" in low:
+            return (
+                "insufficient_balance_or_allowance: CLOB 仍看不到 pUSD/授权；"
+                "网页确认可交易现金，并调用过余额刷新"
+            )
+        return msg[:300]
     def calc_copy_notional(
         self,
         leader_notional: float,
@@ -1828,7 +1880,7 @@ class LiveTrader:
                 notional=notional,
                 token_id=token_id,
                 price_cap=price_cap,
-                error=str(e),
+                error=self._format_order_error(e),
                 wallet_budget=w_budget,
                 wallet_remaining=w_left,
             )
@@ -2004,7 +2056,7 @@ class LiveTrader:
                 notional=notional_est,
                 token_id=token_id,
                 price_cap=price_floor,
-                error=str(e),
+                error=self._format_order_error(e),
                 wallet_remaining=our_size,
             )
 
