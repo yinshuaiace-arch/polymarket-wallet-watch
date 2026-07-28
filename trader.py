@@ -115,7 +115,7 @@ class LiveTrader:
         # Bankroll + compound sizing
         self.bankroll_base = float(trading_cfg.get("bankroll", 100))
         self.bankroll = self.bankroll_base
-        self.bankroll_mode = str(trading_cfg.get("bankroll_mode") or "fixed").lower()
+        self.bankroll_mode = str(trading_cfg.get("bankroll_mode") or "equity").lower()
         self.bankroll_min = float(trading_cfg.get("bankroll_min", 0))
         self.bankroll_max = float(trading_cfg.get("bankroll_max") or 0)
         # bankroll mode defaults: ~10% per trade of bankroll
@@ -259,7 +259,11 @@ class LiveTrader:
         return 0.0
 
     def _fetch_portfolio_equity(self) -> float | None:
-        """Portfolio mark (cash + positions) via public Data API."""
+        """Portfolio mark of open positions via public Data API.
+
+        Note: official /value = position value only (NOT idle USDC cash).
+        Cash must come from authenticated CLOB collateral balance.
+        """
         funder = os.getenv("POLY_FUNDER_ADDRESS") or os.getenv("FUNDER") or ""
         if not funder:
             return None
@@ -336,35 +340,34 @@ class LiveTrader:
                 equity = self._last_equity if self._last_equity is not None else self.bankroll_base
                 source = "cached_or_base"
         else:
-            # default: equity (portfolio value) — best for 复利 with open positions
-            equity = self._fetch_portfolio_equity()
-            source = "equity"
-            # Public /value often lags cash deposits (UI shows $100 while API says 0).
-            # Prefer CLOB collateral when equity missing or zero.
-            if equity is None or float(equity) <= 0:
-                col = self._fetch_collateral_balance()
-                if col is not None and float(col) > 0:
-                    equity = col
-                    source = "collateral_fallback"
-                elif equity is None:
-                    equity = (
-                        self._last_equity
-                        if self._last_equity is not None
-                        else self.bankroll_base
-                    )
-                    source = "cached_or_base"
-                elif col is None:
-                    # equity=0 but collateral unreadable — don't wipe configured bankroll
+            # "equity" = open position mark (/value) + tradable USDC (CLOB collateral).
+            # Official /value is "total value of positions" only — pure cash shows as $0.
+            pos = self._fetch_portfolio_equity()
+            col = self._fetch_collateral_balance()
+            if pos is None and col is None:
+                equity = (
+                    self._last_equity
+                    if self._last_equity is not None
+                    else self.bankroll_base
+                )
+                source = "cached_or_base"
+            else:
+                pos_f = float(pos or 0.0)
+                if col is not None:
+                    equity = pos_f + float(col)
+                    source = "positions_plus_collateral"
+                elif pos_f > 0:
+                    # Have positions but cash unread — use marks only
+                    equity = pos_f
+                    source = "positions_only"
+                else:
+                    # Cash unread + no positions: don't treat as broke
                     equity = (
                         self._last_equity
                         if self._last_equity is not None and self._last_equity > 0
                         else self.bankroll_base
                     )
-                    source = "base_while_equity_api_zero"
-                else:
-                    # both equity and collateral confirmed ~0
-                    equity = 0.0
-                    source = "equity_and_collateral_zero"
+                    source = "base_while_cash_unknown"
 
         equity_f = float(equity)
         clipped = max(self.bankroll_min, equity_f)
