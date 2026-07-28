@@ -339,12 +339,32 @@ class LiveTrader:
             # default: equity (portfolio value) — best for 复利 with open positions
             equity = self._fetch_portfolio_equity()
             source = "equity"
-            if equity is None:
-                # fallback collateral then cache/base
-                equity = self._fetch_collateral_balance()
-                source = "collateral_fallback" if equity is not None else "cached_or_base"
-                if equity is None:
-                    equity = self._last_equity if self._last_equity is not None else self.bankroll_base
+            # Public /value often lags cash deposits (UI shows $100 while API says 0).
+            # Prefer CLOB collateral when equity missing or zero.
+            if equity is None or float(equity) <= 0:
+                col = self._fetch_collateral_balance()
+                if col is not None and float(col) > 0:
+                    equity = col
+                    source = "collateral_fallback"
+                elif equity is None:
+                    equity = (
+                        self._last_equity
+                        if self._last_equity is not None
+                        else self.bankroll_base
+                    )
+                    source = "cached_or_base"
+                elif col is None:
+                    # equity=0 but collateral unreadable — don't wipe configured bankroll
+                    equity = (
+                        self._last_equity
+                        if self._last_equity is not None and self._last_equity > 0
+                        else self.bankroll_base
+                    )
+                    source = "base_while_equity_api_zero"
+                else:
+                    # both equity and collateral confirmed ~0
+                    equity = 0.0
+                    source = "equity_and_collateral_zero"
 
         equity_f = float(equity)
         clipped = max(self.bankroll_min, equity_f)

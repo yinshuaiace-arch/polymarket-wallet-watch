@@ -33,7 +33,7 @@
     "dry_run": false,
     "env_file": ".env",
     "bankroll": 100,
-    "bankroll_mode": "equity",
+    "bankroll_mode": "collateral",
     "bankroll_min": 0,
     "bankroll_max": 0,
     "size_mode": "bankroll",
