@@ -293,23 +293,42 @@ class LiveTrader:
         return None
 
     def _fetch_collateral_balance(self) -> float | None:
-        """CLOB USDC collateral (requires authenticated client)."""
+        """CLOB pUSD collateral (requires authenticated client).
+
+        CLOB V2 settles in pUSD (6 decimals). Cache can stay stale after deposit —
+        always refresh via update_balance_allowance first.
+        """
         try:
             client = self._client or (self.build_client() if self.enabled else None)
             if client is None:
                 return None
             from py_clob_client_v2 import AssetType, BalanceAllowanceParams
 
-            resp = client.get_balance_allowance(
-                BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
-            )
+            params = BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
+            try:
+                client.update_balance_allowance(params)
+            except Exception as e:  # noqa: BLE001
+                log.warning("update_balance_allowance failed: %s", e)
+
+            resp = client.get_balance_allowance(params)
             if isinstance(resp, dict):
                 bal = resp.get("balance")
                 if bal is None:
                     bal = resp.get("balanceAllowance") or resp.get("available")
                 if bal is not None:
-                    # CLOB returns USDC in 6-decimal atomic units
-                    return float(bal) / 1_000_000.0
+                    raw = float(bal)
+                    # Atomic 6-decimal units when large; already-human if small.
+                    usdc = raw / 1_000_000.0 if raw >= 1000 else raw
+                    allow = resp.get("allowance") or resp.get("allowances")
+                    log.info(
+                        "CLOB collateral raw=%s -> $%.4f allowance=%s",
+                        bal,
+                        usdc,
+                        allow if not isinstance(allow, dict) else "dict",
+                    )
+                    return usdc
+            else:
+                log.warning("unexpected balance response: %r", resp)
         except Exception as e:  # noqa: BLE001
             log.warning("collateral fetch failed: %s", e)
         return None
@@ -356,6 +375,16 @@ class LiveTrader:
                 if col is not None:
                     equity = pos_f + float(col)
                     source = "positions_plus_collateral"
+                    # CLOB may still report $0 right after UI deposit / before wrap.
+                    # Keep configured bankroll so we don't disable trading.
+                    if equity <= 0 and self.bankroll_base > 0:
+                        log.warning(
+                            "CLOB+positions=$0 but bankroll_base=$%.2f — using base "
+                            "(deposit may need pUSD wrap or balance cache refresh)",
+                            self.bankroll_base,
+                        )
+                        equity = self.bankroll_base
+                        source = "base_while_clob_zero"
                 elif pos_f > 0:
                     # Have positions but cash unread — use marks only
                     equity = pos_f
