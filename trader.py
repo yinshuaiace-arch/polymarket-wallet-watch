@@ -212,6 +212,16 @@ class LiveTrader:
             if trading_cfg.get("max_notional_pct") is not None
             else (0.10 if self.size_mode == "bankroll" else 0)
         )
+        # High-frequency / large desks: smaller per-trade clip so we can follow many adds
+        self.whale_max_notional_pct = float(
+            trading_cfg["whale_max_notional_pct"]
+            if trading_cfg.get("whale_max_notional_pct") is not None
+            else 0.03
+        )
+        self.whale_leader_notional = float(trading_cfg.get("whale_leader_notional") or 300)
+        self.whale_med_notional = float(trading_cfg.get("whale_med_notional") or 200)
+        self.whale_avg_notional = float(trading_cfg.get("whale_avg_notional") or 400)
+        self._wallet_meta: dict[str, dict[str, Any]] = {}
         self.daily_max_pct = float(trading_cfg.get("daily_max_pct") or 0)
         self.compound_refresh_seconds = float(trading_cfg.get("compound_refresh_seconds", 300))
         self._last_equity_refresh = 0.0
@@ -737,6 +747,16 @@ class LiveTrader:
         self.refresh_bankroll(force=False)
         self._roll_day_if_needed()
         rows = list(active or [])
+        self._wallet_meta = {}
+        for row in rows:
+            w = str(row.get("wallet") or "").lower()
+            if not w:
+                continue
+            self._wallet_meta[w] = {
+                "med_notional": float(row.get("med_notional") or 0),
+                "avg_notional": float(row.get("avg_notional") or 0),
+                "name": row.get("name"),
+            }
         deployable = self.deployable
         if not rows or not self.dynamic_sizing or deployable <= 0:
             self._alloc = {}
@@ -989,6 +1009,26 @@ class LiveTrader:
                 "网页确认可交易现金，并调用过余额刷新"
             )
         return msg[:300]
+    def _is_whale_clip(
+        self,
+        leader_notional: float,
+        wallet: str | None = None,
+    ) -> bool:
+        """True → use smaller per-trade size (follow many adds from large/HF desks)."""
+        if self.whale_max_notional_pct <= 0:
+            return False
+        if self.whale_leader_notional > 0 and float(leader_notional) >= self.whale_leader_notional:
+            return True
+        if wallet:
+            meta = self._wallet_meta.get(wallet.lower()) or {}
+            med = float(meta.get("med_notional") or 0)
+            avg = float(meta.get("avg_notional") or 0)
+            if self.whale_med_notional > 0 and med >= self.whale_med_notional:
+                return True
+            if self.whale_avg_notional > 0 and avg >= self.whale_avg_notional:
+                return True
+        return False
+
     def calc_copy_notional(
         self,
         leader_notional: float,
@@ -998,6 +1038,7 @@ class LiveTrader:
 
         size_mode=bankroll (default): ignore leader $, use our allocation /
         per-trade cap. size_mode=leader: leader_notional × copy_ratio.
+        Large/HF desks use whale_max_notional_pct for a smaller clip.
         """
         daily_left = self.remaining_daily_budget()
         pool_left = self._pool_remaining()
@@ -1012,11 +1053,16 @@ class LiveTrader:
             elif self._alloc:
                 return 0.0, 0.0, 0.0
 
+        whale = self._is_whale_clip(leader_notional, wallet)
         if self.size_mode == "leader":
             raw = float(leader_notional) * self.copy_ratio
+            if whale and self.whale_max_notional_pct > 0:
+                raw = min(raw, max(self.min_notional, round(self.bankroll * self.whale_max_notional_pct, 2)))
         else:
             # Our capital only: one trade = per-trade max (or remaining budget)
-            if self.max_notional > 0:
+            if whale and self.whale_max_notional_pct > 0:
+                raw = max(self.min_notional, round(self.bankroll * self.whale_max_notional_pct, 2))
+            elif self.max_notional > 0:
                 raw = self.max_notional
             else:
                 raw = wallet_left
@@ -1537,8 +1583,17 @@ class LiveTrader:
         wallet: str | None = None,
     ) -> TradeResult:
         self.refresh_bankroll(force=False)
+        whale = self._is_whale_clip(leader_notional, wallet)
         notional, w_budget, w_left = self.calc_copy_notional(leader_notional, wallet)
         price_cap = self._price_cap(leader_price)
+        if whale and notional > 0:
+            log.info(
+                "whale_clip size=$%.2f (pct=%.0f%%) leader=$%.0f | %s",
+                notional,
+                self.whale_max_notional_pct * 100,
+                leader_notional,
+                (title or "")[:40],
+            )
         if notional <= 0:
             return TradeResult(
                 ok=False,

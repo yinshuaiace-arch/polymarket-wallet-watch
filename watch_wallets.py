@@ -53,6 +53,7 @@ class WalletScore:
     last_trade_utc: str = ""
     hours_since_trade: float | None = None
     med_notional: float = 0.0
+    avg_notional: float = 0.0
     markets: int = 0
     buy_sell: str = ""
     categories: dict[str, int] = field(default_factory=dict)
@@ -262,6 +263,7 @@ def score_wallet(
     style = trades.get("style") or "未知"
     hours = trades.get("hours_since_trade")
     med = float(trades.get("med_notional") or 0)
+    avg_n = float(trades.get("avg_notional") or 0)
     markets = int(trades.get("markets") or 0)
     large_fill_pct = float(trades.get("large_fill_pct") or 0)
     buy_ratio = float(trades.get("buy_ratio") or 0)
@@ -443,6 +445,7 @@ def score_wallet(
         last_trade_utc=trades.get("last_trade_utc") or "",
         hours_since_trade=trades.get("hours_since_trade"),
         med_notional=med,
+        avg_notional=round(avg_n, 2),
         markets=markets,
         buy_sell=trades.get("buy_sell") or "",
         categories=dict(cats) if isinstance(cats, dict) else dict(cats),
