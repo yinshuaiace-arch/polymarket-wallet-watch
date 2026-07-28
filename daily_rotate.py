@@ -1371,6 +1371,11 @@ def main() -> int:
     ap.add_argument("--daemon", action="store_true", help="Interval rotate + signal/live-copy loop")
     ap.add_argument("--signals-once", action="store_true", help="Poll signals once for active wallets")
     ap.add_argument("--test-auth", action="store_true", help="Build CLOB client and exit")
+    ap.add_argument(
+        "--check-balance",
+        action="store_true",
+        help="Print CLOB / on-chain pUSD / positions balances and exit",
+    )
     args = ap.parse_args()
 
     cfg_path = Path(args.config)
@@ -1392,13 +1397,27 @@ def main() -> int:
 
     setup_logging(ROOT / cfg["log_path"])
 
-    if args.test_auth:
+    if args.test_auth or args.check_balance:
         cfg["trading"]["enabled"] = True
         t = get_trader(cfg)
         assert t is not None
         t.dry_run = True
         client = t.build_client()
         log.info("auth ok server_time=%s", getattr(client, "get_server_time", lambda: "?")())
+        report = t.diagnose_balances()
+        t.refresh_bankroll(force=True)
+        log.info(
+            "resolved bankroll=$%.2f deployable=$%.2f src=%s",
+            t.bankroll,
+            t.deployable,
+            t._equity_source,
+        )
+        if args.check_balance:
+            cash = report.get("cash_used")
+            if cash is None or float(cash) <= 0:
+                log.error("cash still $0 — check POLY_FUNDER_ADDRESS / deposit")
+                return 2
+            log.info("check-balance OK cash=$%.2f", float(cash))
         return 0
 
     if args.daemon:

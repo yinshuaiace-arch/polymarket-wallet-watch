@@ -45,8 +45,8 @@ cp .env.example .env
 |---|---|
 | `dry_run` | **`false`=真下单**；演练可临时改 `true` |
 | `size_mode` | **`bankroll`**=按你的资金动态开仓；`leader`=按对方金额×`copy_ratio` |
-| `bankroll` | 基准资金（默认 100U）；`equity` 模式会按「持仓市值+/CLOB现金」动态刷新 |
-| `bankroll_mode` | `equity`=持仓`/value`+CLOB抵押金（可复利）；`collateral`=只跟现金；`fixed`=写死 bankroll |
+| `bankroll` | 基准资金（默认 100U）；`equity` 按「持仓+/pUSD现金」动态刷新 |
+| `bankroll_mode` | `equity`=持仓`/value`+现金（CLOB∪链上pUSD）；`collateral`=只跟现金；`fixed`=写死 |
 | `reserve_pct` | 预留现金（默认 10% → 可部署约 90U） |
 | `max_notional_pct` | 单笔 ≈ bankroll × 10%（约 $10） |
 | `wallet_budget_cap` | 按跟单钱包拆份额 |
@@ -89,8 +89,10 @@ pip install -r requirements.txt
 # 选人
 python3 daily_rotate.py --once
 
-# 验证 CLOB 鉴权（需已填 .env，且 trading.enabled=true）
+# 验证 CLOB 鉴权 + 余额来源（需已填 .env）
 python3 daily_rotate.py --test-auth
+python3 daily_rotate.py --check-balance
+# 应看到 on-chain pUSD≈账户现金，bankroll 不再被打成 $0
 
 # 先 dry_run 跑守护进程
 # 确认 config: enabled=true, dry_run=true

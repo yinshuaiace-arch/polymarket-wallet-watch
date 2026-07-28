@@ -78,6 +78,94 @@ def _parse_fill_day(ts: str) -> str | None:
         return ts[:10] if len(ts) >= 10 else None
 
 
+# Polygon collateral tokens (CLOB V2)
+PUSD_TOKEN = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
+USDCE_TOKEN = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
+DEFAULT_POLYGON_RPCS = (
+    "https://1rpc.io/matic",
+    "https://polygon-bor.publicnode.com",
+    "https://rpc.ankr.com/polygon",
+)
+
+
+def _funder_address() -> str:
+    return (os.getenv("POLY_FUNDER_ADDRESS") or os.getenv("FUNDER") or "").strip()
+
+
+def _rpc_eth_call(to: str, data: str, rpcs: list[str] | None = None) -> str | None:
+    """JSON-RPC eth_call; returns hex result or None."""
+    import subprocess
+    import urllib.error
+    import urllib.request
+
+    payload = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "eth_call",
+            "params": [{"to": to, "data": data}, "latest"],
+        }
+    ).encode()
+    for rpc in rpcs or list(DEFAULT_POLYGON_RPCS):
+        try:
+            req = urllib.request.Request(
+                rpc,
+                data=payload,
+                headers={"content-type": "application/json", "user-agent": "polymarket-wallet-watch/1.0"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                body = json.loads(resp.read().decode())
+            result = body.get("result")
+            if isinstance(result, str) and result.startswith("0x"):
+                return result
+        except Exception:  # noqa: BLE001
+            # fallback: curl (Windows VPS usually has curl.exe)
+            try:
+                out = subprocess.check_output(
+                    [
+                        "curl",
+                        "-sS",
+                        "-X",
+                        "POST",
+                        rpc,
+                        "-H",
+                        "content-type: application/json",
+                        "--max-time",
+                        "15",
+                        "-d",
+                        payload.decode(),
+                    ],
+                    text=True,
+                )
+                body = json.loads(out)
+                result = body.get("result")
+                if isinstance(result, str) and result.startswith("0x"):
+                    return result
+            except Exception:
+                continue
+    return None
+
+
+def _erc20_balance(token: str, holder: str) -> float | None:
+    """Read ERC-20 balanceOf (assume 6 decimals for USDC/pUSD)."""
+    if not token or not holder or not holder.startswith("0x") or len(holder) < 42:
+        return None
+    data = "0x70a08231" + holder[2:].lower().rjust(64, "0")
+    rpcs = []
+    env_rpc = (os.getenv("POLYGON_RPC_URL") or os.getenv("POLYGON_RPC") or "").strip()
+    if env_rpc:
+        rpcs.append(env_rpc)
+    rpcs.extend(DEFAULT_POLYGON_RPCS)
+    hex_bal = _rpc_eth_call(token, data, rpcs)
+    if not hex_bal:
+        return None
+    try:
+        return int(hex_bal, 16) / 1_000_000.0
+    except ValueError:
+        return None
+
+
 class LiveTrader:
     """Place copy market buys on Polymarket CLOB."""
 
@@ -259,12 +347,8 @@ class LiveTrader:
         return 0.0
 
     def _fetch_portfolio_equity(self) -> float | None:
-        """Portfolio mark of open positions via public Data API.
-
-        Note: official /value = position value only (NOT idle USDC cash).
-        Cash must come from authenticated CLOB collateral balance.
-        """
-        funder = os.getenv("POLY_FUNDER_ADDRESS") or os.getenv("FUNDER") or ""
+        """Open-position mark via public Data API (/value = positions only)."""
+        funder = _funder_address()
         if not funder:
             return None
         try:
@@ -292,19 +376,19 @@ class LiveTrader:
             log.warning("equity fetch failed: %s", e)
         return None
 
-    def _fetch_collateral_balance(self) -> float | None:
-        """CLOB pUSD collateral (requires authenticated client).
-
-        CLOB V2 settles in pUSD (6 decimals). Cache can stay stale after deposit —
-        always refresh via update_balance_allowance first.
-        """
+    def _fetch_clob_collateral(self) -> float | None:
+        """Authenticated CLOB pUSD balance (may lag on-chain; refresh cache first)."""
         try:
             client = self._client or (self.build_client() if self.enabled else None)
             if client is None:
                 return None
             from py_clob_client_v2 import AssetType, BalanceAllowanceParams
 
-            params = BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
+            sig = int(os.getenv("POLY_SIGNATURE_TYPE", "3"))
+            params = BalanceAllowanceParams(
+                asset_type=AssetType.COLLATERAL,
+                signature_type=sig,
+            )
             try:
                 client.update_balance_allowance(params)
             except Exception as e:  # noqa: BLE001
@@ -317,21 +401,90 @@ class LiveTrader:
                     bal = resp.get("balanceAllowance") or resp.get("available")
                 if bal is not None:
                     raw = float(bal)
-                    # Atomic 6-decimal units when large; already-human if small.
                     usdc = raw / 1_000_000.0 if raw >= 1000 else raw
-                    allow = resp.get("allowance") or resp.get("allowances")
-                    log.info(
-                        "CLOB collateral raw=%s -> $%.4f allowance=%s",
-                        bal,
-                        usdc,
-                        allow if not isinstance(allow, dict) else "dict",
-                    )
+                    log.info("CLOB collateral raw=%s -> $%.4f", bal, usdc)
                     return usdc
-            else:
-                log.warning("unexpected balance response: %r", resp)
+            log.warning("unexpected CLOB balance response: %r", resp)
         except Exception as e:  # noqa: BLE001
-            log.warning("collateral fetch failed: %s", e)
+            log.warning("CLOB collateral fetch failed: %s", e)
         return None
+
+    def _fetch_onchain_cash(self) -> tuple[float | None, float | None]:
+        """Return (pUSD, USDC.e) balances for POLY_FUNDER_ADDRESS."""
+        funder = _funder_address()
+        if not funder:
+            return None, None
+        pusd = _erc20_balance(PUSD_TOKEN, funder)
+        usdce = _erc20_balance(USDCE_TOKEN, funder)
+        if pusd is not None or usdce is not None:
+            log.info(
+                "on-chain funder=%s.. pUSD=$%s USDC.e=$%s",
+                funder[:10],
+                f"{pusd:.4f}" if pusd is not None else "?",
+                f"{usdce:.4f}" if usdce is not None else "?",
+            )
+        return pusd, usdce
+
+    def _fetch_cash_balance(self) -> tuple[float | None, str]:
+        """Best-effort tradable cash: max(CLOB pUSD, on-chain pUSD).
+
+        CLOB V2 collateral is pUSD. Public /value ignores cash. CLOB
+        balance-allowance can stay at $0 after deposit even when on-chain
+        pUSD is correct — prefer the larger reliable reading.
+        """
+        clob = self._fetch_clob_collateral()
+        pusd, usdce = self._fetch_onchain_cash()
+
+        if usdce is not None and usdce >= 1.0 and (pusd is None or pusd < 0.5):
+            log.warning(
+                "USDC.e=$%.2f on funder but pUSD≈0 — CLOB V2 needs pUSD; "
+                "deposit via Polymarket UI (auto-wrap) or wrap via CollateralOnramp",
+                usdce,
+            )
+
+        candidates: list[tuple[float, str]] = []
+        if clob is not None:
+            candidates.append((float(clob), "clob"))
+        if pusd is not None:
+            candidates.append((float(pusd), "onchain_pusd"))
+
+        if not candidates:
+            return None, "none"
+
+        best_val, best_src = max(candidates, key=lambda x: x[0])
+        if len(candidates) > 1:
+            other = [f"{s}=${v:.2f}" for v, s in candidates]
+            log.info("cash sources %s -> using %s=$%.2f", ", ".join(other), best_src, best_val)
+        return best_val, best_src
+
+    def diagnose_balances(self) -> dict[str, Any]:
+        """Print/return all balance sources for debugging."""
+        funder = _funder_address()
+        pos = self._fetch_portfolio_equity()
+        clob = self._fetch_clob_collateral() if self.enabled else None
+        pusd, usdce = self._fetch_onchain_cash()
+        cash, cash_src = self._fetch_cash_balance() if self.enabled else (pusd, "onchain_only")
+        report = {
+            "funder": funder,
+            "positions_value": pos,
+            "clob_collateral": clob,
+            "onchain_pusd": pusd,
+            "onchain_usdce": usdce,
+            "cash_used": cash,
+            "cash_source": cash_src,
+            "bankroll_mode": self.bankroll_mode,
+            "bankroll_base": self.bankroll_base,
+            "implied_equity": (float(pos or 0) + float(cash or 0))
+            if pos is not None or cash is not None
+            else None,
+        }
+        log.info("balance diagnose: %s", json.dumps(report, ensure_ascii=False))
+        return report
+
+    def _fetch_collateral_balance(self) -> float | None:
+        """Compat alias: resolved cash (CLOB and/or on-chain pUSD)."""
+        cash, _src = self._fetch_cash_balance()
+        return cash
 
     def refresh_bankroll(self, force: bool = False) -> float:
         """Update bankroll from equity/collateral for compounding; scale trade caps."""
@@ -353,17 +506,18 @@ class LiveTrader:
             equity = self.bankroll_base
             source = "fixed"
         elif mode == "collateral":
-            equity = self._fetch_collateral_balance()
-            source = "collateral"
-            if equity is None:
+            cash, cash_src = self._fetch_cash_balance()
+            if cash is not None:
+                equity = cash
+                source = f"collateral:{cash_src}"
+            else:
                 equity = self._last_equity if self._last_equity is not None else self.bankroll_base
                 source = "cached_or_base"
         else:
-            # "equity" = open position mark (/value) + tradable USDC (CLOB collateral).
-            # Official /value is "total value of positions" only — pure cash shows as $0.
+            # equity = open positions (/value) + cash (CLOB pUSD ∪ on-chain pUSD)
             pos = self._fetch_portfolio_equity()
-            col = self._fetch_collateral_balance()
-            if pos is None and col is None:
+            cash, cash_src = self._fetch_cash_balance()
+            if pos is None and cash is None:
                 equity = (
                     self._last_equity
                     if self._last_equity is not None
@@ -372,31 +526,18 @@ class LiveTrader:
                 source = "cached_or_base"
             else:
                 pos_f = float(pos or 0.0)
-                if col is not None:
-                    equity = pos_f + float(col)
-                    source = "positions_plus_collateral"
-                    # CLOB may still report $0 right after UI deposit / before wrap.
-                    # Keep configured bankroll so we don't disable trading.
-                    if equity <= 0 and self.bankroll_base > 0:
-                        log.warning(
-                            "CLOB+positions=$0 but bankroll_base=$%.2f — using base "
-                            "(deposit may need pUSD wrap or balance cache refresh)",
-                            self.bankroll_base,
-                        )
-                        equity = self.bankroll_base
-                        source = "base_while_clob_zero"
-                elif pos_f > 0:
-                    # Have positions but cash unread — use marks only
-                    equity = pos_f
-                    source = "positions_only"
-                else:
-                    # Cash unread + no positions: don't treat as broke
-                    equity = (
-                        self._last_equity
-                        if self._last_equity is not None and self._last_equity > 0
-                        else self.bankroll_base
+                cash_f = float(cash or 0.0)
+                equity = pos_f + cash_f
+                source = f"positions_plus_{cash_src}"
+                if equity <= 0 and self.bankroll_base > 0:
+                    log.warning(
+                        "resolved equity=$0 (pos=$%.2f cash=$%.2f) — using bankroll_base=$%.2f",
+                        pos_f,
+                        cash_f,
+                        self.bankroll_base,
                     )
-                    source = "base_while_cash_unknown"
+                    equity = self.bankroll_base
+                    source = "base_while_resolved_zero"
 
         equity_f = float(equity)
         clipped = max(self.bankroll_min, equity_f)
