@@ -72,8 +72,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "signal_poll_seconds": 2,
     "signal_trade_limit": 25,
     "signal_min_notional": 100,
-    # Same leader wallet + market: copy BUY at most N times (scale-in protection)
-    "max_copies_per_market": 3,
     "state_path": "state/active_wallets.json",
     "history_path": "state/rotation_history.jsonl",
     "signals_path": "out/signals.jsonl",
@@ -919,54 +917,6 @@ def trade_key(wallet: str, t: dict[str, Any]) -> str:
     return f"{wallet}:{tx}:{asset}:{ts}:{side}:{size}:{price}"
 
 
-def market_key_from_trade(t: dict[str, Any]) -> str:
-    """Stable market id for per-market copy caps (prefer conditionId)."""
-    return str(
-        t.get("conditionId")
-        or t.get("eventSlug")
-        or t.get("title")
-        or t.get("token_id")
-        or t.get("asset")
-        or ""
-    )
-
-
-def load_market_copy_counts(
-    fills_path: Path,
-    *,
-    lookback: int = 8000,
-) -> dict[tuple[str, str], int]:
-    """Count successful live BUY copies per (leader_wallet, market)."""
-    counts: dict[tuple[str, str], int] = {}
-    if not fills_path.exists():
-        return counts
-    try:
-        lines = fills_path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return counts
-    for line in lines[-lookback:]:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not row.get("copy_ok"):
-            continue
-        if row.get("copy_dry_run"):
-            continue
-        if str(row.get("side") or "BUY").upper() != "BUY":
-            continue
-        w = str(row.get("wallet") or "").lower()
-        mkey = market_key_from_trade(row)
-        if not w or not mkey:
-            continue
-        key = (w, mkey)
-        counts[key] = counts.get(key, 0) + 1
-    return counts
-
-
 def warm_seen_from_active(
     cfg: dict[str, Any],
     seen: dict[str, None],
@@ -1068,11 +1018,9 @@ def poll_signals_once(
         if not active:
             return 0
     min_notional = float(cfg["signal_min_notional"])
-    max_copies_mkt = int(cfg.get("max_copies_per_market") or 0)
     signals_path = ROOT / cfg["signals_path"]
     fills_path = ROOT / cfg.get("fills_path", "out/fills.jsonl")
     copy_sells = bool((cfg.get("trading") or {}).get("copy_sells", False))
-    market_copy_counts = load_market_copy_counts(fills_path) if max_copies_mkt > 0 else {}
     n_new = 0
     trade_limit = int(cfg.get("signal_trade_limit", 25))
 
@@ -1119,7 +1067,6 @@ def poll_signals_once(
             if key in seen:
                 continue
             token_id = str(t.get("asset") or "")
-            mkey = market_key_from_trade(t)
             sig = {
                 "ts": datetime.now(tz=timezone.utc).isoformat(),
                 "wallet": wallet,
@@ -1131,7 +1078,6 @@ def poll_signals_once(
                 "size": size,
                 "notional": round(notional, 2),
                 "token_id": token_id,
-                "conditionId": t.get("conditionId"),
                 "timestamp": t.get("timestamp"),
                 "tx": t.get("transactionHash"),
                 "eventSlug": t.get("eventSlug"),
@@ -1152,63 +1098,36 @@ def poll_signals_once(
             copy_done = False
             copy_ok = False
             if trader is not None and side == "BUY":
-                mk = (wallet.lower(), mkey)
-                already = market_copy_counts.get(mk, 0)
-                if max_copies_mkt > 0 and mkey and already >= max_copies_mkt:
-                    log.info(
-                        "SKIP BUY market_copy_cap %s already=%d/%d | %s",
-                        row.get("name"),
-                        already,
-                        max_copies_mkt,
-                        (t.get("title") or "")[:50],
-                    )
-                    fill = {
-                        **sig,
-                        "copy_ok": False,
-                        "copy_dry_run": False,
-                        "copy_notional": 0,
-                        "copy_error": "market_copy_cap",
-                        "market_copies": already,
-                        "max_copies_per_market": max_copies_mkt,
-                    }
-                    append_jsonl(fills_path, fill)
-                    copy_done = True
-                    copy_ok = True  # permanent skip — consume seen
-                else:
-                    result = trader.copy_buy(
-                        token_id=token_id,
-                        leader_price=price,
-                        leader_notional=notional,
-                        title=str(t.get("title") or ""),
-                        wallet=wallet,
-                    )
-                    copy_done = True
-                    err = str(result.error or "")
-                    # permanent skips should consume seen; transient (network/reject) retry
-                    copy_ok = bool(result.ok) or err.startswith("ask_above_slippage") or err in (
-                        "notional_below_min_or_budget_cap",
-                        "missing_token_id",
-                    )
-                    fill = {
-                        **sig,
-                        "copy_ok": result.ok,
-                        "copy_dry_run": result.dry_run,
-                        "copy_notional": result.notional,
-                        "copy_price_cap": result.price_cap,
-                        "copy_error": result.error,
-                        "wallet_budget": result.wallet_budget,
-                        "wallet_remaining": result.wallet_remaining,
-                        "market_copies": already,
-                        "max_copies_per_market": max_copies_mkt,
-                        "copy_response": result.response
-                        if isinstance(result.response, (dict, str, int, float, bool, type(None)))
-                        else str(result.response),
-                    }
-                    append_jsonl(fills_path, fill)
-                    if result.ok and not result.dry_run and mkey:
-                        market_copy_counts[mk] = already + 1
-                    if not result.ok:
-                        log.warning("copy failed: %s", result.error)
+                result = trader.copy_buy(
+                    token_id=token_id,
+                    leader_price=price,
+                    leader_notional=notional,
+                    title=str(t.get("title") or ""),
+                    wallet=wallet,
+                )
+                copy_done = True
+                err = str(result.error or "")
+                # permanent skips should consume seen; transient (network/reject) retry
+                copy_ok = bool(result.ok) or err.startswith("ask_above_slippage") or err in (
+                    "notional_below_min_or_budget_cap",
+                    "missing_token_id",
+                )
+                fill = {
+                    **sig,
+                    "copy_ok": result.ok,
+                    "copy_dry_run": result.dry_run,
+                    "copy_notional": result.notional,
+                    "copy_price_cap": result.price_cap,
+                    "copy_error": result.error,
+                    "wallet_budget": result.wallet_budget,
+                    "wallet_remaining": result.wallet_remaining,
+                    "copy_response": result.response
+                    if isinstance(result.response, (dict, str, int, float, bool, type(None)))
+                    else str(result.response),
+                }
+                append_jsonl(fills_path, fill)
+                if not result.ok:
+                    log.warning("copy failed: %s", result.error)
             elif trader is not None and side == "SELL" and copy_sells:
                 result = trader.copy_sell(
                     token_id=token_id,

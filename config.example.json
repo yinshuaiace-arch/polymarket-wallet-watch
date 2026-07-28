@@ -20,7 +20,6 @@
   "signal_poll_seconds": 2,
   "signal_trade_limit": 25,
   "signal_min_notional": 100,
-  "max_copies_per_market": 3,
   "state_path": "state/active_wallets.json",
   "history_path": "state/rotation_history.jsonl",
   "signals_path": "out/signals.jsonl",
