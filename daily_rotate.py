@@ -104,7 +104,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "env_file": ".env",
         # 100U bankroll dynamic sizing (leader trade = signal only)
         "bankroll": 100,
-        "bankroll_mode": "equity",
+        "bankroll_mode": "fixed",
         "bankroll_min": 0,
         "bankroll_max": 0,
         "size_mode": "bankroll",

@@ -115,7 +115,7 @@ class LiveTrader:
         # Bankroll + compound sizing
         self.bankroll_base = float(trading_cfg.get("bankroll", 100))
         self.bankroll = self.bankroll_base
-        self.bankroll_mode = str(trading_cfg.get("bankroll_mode") or "equity").lower()
+        self.bankroll_mode = str(trading_cfg.get("bankroll_mode") or "fixed").lower()
         self.bankroll_min = float(trading_cfg.get("bankroll_min", 0))
         self.bankroll_max = float(trading_cfg.get("bankroll_max") or 0)
         # bankroll mode defaults: ~10% per trade of bankroll

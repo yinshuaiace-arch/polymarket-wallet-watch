@@ -21,7 +21,7 @@ cp .env.example .env
   "enabled": true,
   "dry_run": false,
   "bankroll": 100,
-  "bankroll_mode": "equity",
+  "bankroll_mode": "fixed",
   "size_mode": "bankroll",
   "reserve_pct": 0.10,
   "max_notional_pct": 0.10,
