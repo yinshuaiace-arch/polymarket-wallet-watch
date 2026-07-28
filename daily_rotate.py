@@ -126,9 +126,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_notional_per_trade": 0,
         "daily_max_notional": 0,
         "max_slippage_cents": 3,
+        "slippage_mode": "limit_below",
+        "undercut_cents": 1,
+        "limit_ttl_seconds": 300,
+        "cancel_unfilled_limits": True,
+        "open_orders_path": "state/open_orders.json",
         "check_book": True,
         "require_book": False,
         "order_type": "FAK",
+        "limit_order_type": "GTC",
         "copy_sells": True,
     },
 }
@@ -1337,6 +1343,12 @@ def run_daemon(cfg: dict[str, Any]) -> None:
             # Refresh compound bankroll periodically
             if trader is not None:
                 trader.refresh_bankroll(force=False)
+                try:
+                    n_cancel = trader.cancel_stale_orders()
+                    if n_cancel:
+                        log.info("cancelled %d stale limit orders", n_cancel)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("cancel_stale_orders failed: %s", e)
             # If any warm failed, only poll successfully warmed wallets
             poll_signals_once(
                 cfg,

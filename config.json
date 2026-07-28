@@ -54,9 +54,15 @@
     "max_notional_per_trade": 0,
     "daily_max_notional": 0,
     "max_slippage_cents": 3,
+    "slippage_mode": "limit_below",
+    "undercut_cents": 1,
+    "limit_ttl_seconds": 300,
+    "cancel_unfilled_limits": true,
+    "open_orders_path": "state/open_orders.json",
     "check_book": true,
     "require_book": false,
     "order_type": "FAK",
+    "limit_order_type": "GTC",
     "copy_sells": true
   },
   "scoring": {

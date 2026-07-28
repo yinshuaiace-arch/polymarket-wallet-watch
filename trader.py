@@ -29,6 +29,8 @@ class TradeResult:
     error: str = ""
     wallet_budget: float = 0.0
     wallet_remaining: float = 0.0
+    order_id: str = ""
+    resting: bool = False
 
 
 @dataclass
@@ -43,6 +45,19 @@ class WalletAllocation:
     @property
     def remaining(self) -> float:
         return max(0.0, self.budget - self.spent)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(tz=timezone.utc).isoformat()
+
+
+def _parse_iso_ts(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _utc_day() -> str:
@@ -78,9 +93,21 @@ class LiveTrader:
         self.min_notional = float(trading_cfg.get("min_notional_per_trade", 1))
         self.max_slippage = float(trading_cfg.get("max_slippage_cents", 3)) / 100.0
         self.order_type_name = str(trading_cfg.get("order_type", "FAK")).upper()
+        self.limit_order_type_name = str(
+            trading_cfg.get("limit_order_type") or "GTC"
+        ).upper()
+        # When ask > leader+slip: "limit_below"=GTC under leader; "skip"=old behavior
+        self.slippage_mode = str(
+            trading_cfg.get("slippage_mode") or "limit_below"
+        ).lower()
+        # Bid this many cents below leader fill when resting a limit BUY
+        self.undercut = float(trading_cfg.get("undercut_cents", 1)) / 100.0
+        # Cancel resting limit buys after this many seconds (0=never)
+        self.limit_ttl_seconds = float(trading_cfg.get("limit_ttl_seconds", 300))
+        self.cancel_unfilled_limits = bool(trading_cfg.get("cancel_unfilled_limits", True))
         self.daily_max_notional = float(trading_cfg.get("daily_max_notional") or 0)
         self.require_live_confirm = bool(trading_cfg.get("require_live_confirm", True))
-        # Skip BUY if best ask > leader_price + slippage (stale signal protection)
+        # Read book: within slip → FAK; above slip → limit_below (or skip)
         self.check_book = bool(trading_cfg.get("check_book", True))
         # If book fetch fails: False=still allow order (price_cap only); True=skip
         self.require_book = bool(trading_cfg.get("require_book", False))
@@ -128,6 +155,9 @@ class LiveTrader:
             trading_cfg.get("spend_state_path") or "state/spend_state.json"
         )
         self.fills_path = root / str(trading_cfg.get("fills_path") or "out/fills.jsonl")
+        self.open_orders_path = root / str(
+            trading_cfg.get("open_orders_path") or "state/open_orders.json"
+        )
 
         self._spent_day = 0.0
         self._spent_day_key = _utc_day()
@@ -136,10 +166,12 @@ class LiveTrader:
         self._client = None
         self._alloc: dict[str, WalletAllocation] = {}
         self._plan: dict[str, Any] = {}
+        self._open_orders: list[dict[str, Any]] = []
 
         env_file = trading_cfg.get("env_file") or ".env"
         load_dotenv(root / env_file)
         self._load_or_rebuild_spend()
+        self._load_open_orders()
         # Restore last known equity if present, then try live refresh
         loaded = self._read_spend_file() or {}
         if loaded.get("equity") is not None:
@@ -753,16 +785,27 @@ class LiveTrader:
         return round(capped, 2), wallet_budget, wallet_left
 
     def _price_cap(self, leader_price: float) -> float:
-        """BUY limit price. Uses leader + slippage (cents); floor 1¢ slip if unset."""
+        """BUY FAK price cap: willing to pay up to leader + slippage."""
         slip = self.max_slippage if self.max_slippage > 0 else 0.03
         cap = min(0.99, max(0.01, leader_price + slip))
         return round(cap, 4)
+
+    def _price_below_leader(self, leader_price: float) -> float:
+        """BUY resting limit: strictly below leader fill (default −1¢)."""
+        under = self.undercut if self.undercut > 0 else 0.01
+        return round(max(0.01, min(0.99, float(leader_price) - under)), 4)
 
     def _price_floor(self, leader_price: float) -> float:
         """SELL limit price."""
         slip = self.max_slippage if self.max_slippage > 0 else 0.03
         floor = max(0.01, min(0.99, leader_price - slip))
         return round(floor, 4)
+
+    def _resolve_order_type(self, name: str, default: str = "FAK"):
+        from py_clob_client_v2 import OrderType
+
+        key = (name or default).upper()
+        return getattr(OrderType, key, getattr(OrderType, default))
 
     def _best_ask(self, token_id: str, client: Any | None = None) -> float | None:
         """Lowest ask we would pay to BUY. None if unavailable."""
@@ -894,6 +937,296 @@ class LiveTrader:
                 )
 
     @staticmethod
+    def _extract_order_id(resp: Any) -> str:
+        if isinstance(resp, dict):
+            for k in ("orderID", "orderId", "id", "order_id"):
+                v = resp.get(k)
+                if v:
+                    return str(v)
+        if isinstance(resp, str) and len(resp.strip()) >= 8:
+            return resp.strip()
+        return ""
+
+    @staticmethod
+    def _response_is_resting(resp: Any) -> bool:
+        if not isinstance(resp, dict):
+            # Opaque id string from post → treat as resting for GTC tracking
+            return bool(resp)
+        status = str(resp.get("status") or resp.get("orderStatus") or resp.get("state") or "").lower()
+        if status in ("matched", "filled", "confirmed", "mined"):
+            return False
+        if status in ("rejected", "canceled", "cancelled", "failed", "unmatched"):
+            return False
+        if status in ("live", "open", "resting", "accepted", "pending", "untriggered", ""):
+            # empty status + order id usually means accepted/resting on CLOB
+            return True
+        # Unknown status with an id: assume resting so TTL can clean up
+        return bool(LiveTrader._extract_order_id(resp))
+
+    def _load_open_orders(self) -> None:
+        self._open_orders = []
+        if not self.open_orders_path.exists():
+            return
+        try:
+            data = json.loads(self.open_orders_path.read_text(encoding="utf-8"))
+            rows = data.get("orders") if isinstance(data, dict) else data
+            if isinstance(rows, list):
+                self._open_orders = [r for r in rows if isinstance(r, dict) and r.get("order_id")]
+            log.info("loaded %d open limit orders", len(self._open_orders))
+        except Exception as e:  # noqa: BLE001
+            log.warning("failed reading open_orders: %s", e)
+            self._open_orders = []
+
+    def _save_open_orders(self) -> None:
+        self.open_orders_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "updated_at": _utc_now_iso(),
+            "orders": self._open_orders,
+        }
+        tmp = self.open_orders_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self.open_orders_path)
+
+    def _track_open_order(
+        self,
+        *,
+        order_id: str,
+        token_id: str,
+        wallet: str | None,
+        notional: float,
+        price: float,
+        size: float,
+        title: str = "",
+        dry_run: bool = False,
+        side: str = "BUY",
+    ) -> None:
+        if not order_id or notional <= 0:
+            return
+        # Replace duplicate id if re-posted
+        self._open_orders = [o for o in self._open_orders if o.get("order_id") != order_id]
+        self._open_orders.append(
+            {
+                "order_id": order_id,
+                "token_id": token_id,
+                "wallet": (wallet or "").lower(),
+                "notional": round(float(notional), 2),
+                "price": float(price),
+                "size": float(size),
+                "side": side,
+                "title": (title or "")[:120],
+                "posted_at": _utc_now_iso(),
+                "dry_run": bool(dry_run),
+            }
+        )
+        self._save_open_orders()
+        log.info(
+            "track open %s order %s.. $%.2f @%.4f ttl=%.0fs",
+            "DRY" if dry_run else "LIVE",
+            order_id[:12],
+            notional,
+            price,
+            self.limit_ttl_seconds,
+        )
+
+    def _append_cancel_fill(self, row: dict[str, Any]) -> None:
+        try:
+            self.fills_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.fills_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError as e:
+            log.warning("failed writing cancel fill: %s", e)
+
+    def _order_unfilled_notional(self, tracked: dict[str, Any], live: Any | None) -> float:
+        """USDC still outstanding on a tracked limit (for budget release)."""
+        reserved = float(tracked.get("notional") or 0)
+        price = float(tracked.get("price") or 0)
+        size = float(tracked.get("size") or 0)
+        if not isinstance(live, dict):
+            return reserved
+        matched = None
+        for k in ("size_matched", "sizeMatched", "filled_size", "matched"):
+            if live.get(k) is not None:
+                try:
+                    matched = float(live[k])
+                    break
+                except (TypeError, ValueError):
+                    pass
+        if matched is None:
+            # Some APIs report remaining size
+            for k in ("original_size", "originalSize", "size"):
+                if live.get(k) is not None and live.get("size_matched") is None:
+                    break
+            return reserved
+        if price <= 0:
+            return reserved
+        filled_n = max(0.0, matched * price)
+        # If matched looks like atomic, scale
+        if filled_n > reserved * 50:
+            filled_n = filled_n / 1_000_000.0
+        return max(0.0, round(reserved - filled_n, 2))
+
+    def _is_order_still_open(self, live: Any) -> bool:
+        if live is None:
+            return True  # assume open if we can't fetch (will retry cancel)
+        if isinstance(live, dict):
+            status = str(live.get("status") or live.get("orderStatus") or live.get("state") or "").lower()
+            if status in (
+                "matched",
+                "filled",
+                "confirmed",
+                "mined",
+                "canceled",
+                "cancelled",
+                "rejected",
+                "failed",
+            ):
+                return False
+            if status in ("live", "open", "resting", "accepted", "pending"):
+                return True
+            # fallback: remaining size
+            try:
+                orig = float(live.get("original_size") or live.get("originalSize") or live.get("size") or 0)
+                matched = float(live.get("size_matched") or live.get("sizeMatched") or 0)
+                if orig > 0 and matched + 1e-9 >= orig:
+                    return False
+            except (TypeError, ValueError):
+                pass
+        return True
+
+    def cancel_stale_orders(self) -> int:
+        """Cancel resting limit buys older than limit_ttl_seconds; release budget."""
+        if not self.cancel_unfilled_limits or self.limit_ttl_seconds <= 0:
+            return 0
+        if not self._open_orders:
+            return 0
+
+        import time as _time
+
+        now = _time.time()
+        kept: list[dict[str, Any]] = []
+        cancelled_n = 0
+
+        for row in list(self._open_orders):
+            posted = _parse_iso_ts(str(row.get("posted_at") or ""))
+            age = (now - posted) if posted is not None else self.limit_ttl_seconds + 1
+            if age < self.limit_ttl_seconds:
+                kept.append(row)
+                continue
+
+            order_id = str(row.get("order_id") or "")
+            dry = bool(row.get("dry_run"))
+            wallet = str(row.get("wallet") or "") or None
+            title = str(row.get("title") or "")
+
+            live_info: Any = None
+            still_open = True
+            if not dry and self.enabled:
+                try:
+                    client = self._client or self.build_client()
+                    live_info = client.get_order(order_id)
+                    still_open = self._is_order_still_open(live_info)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("get_order %s failed: %s — will try cancel", order_id[:12], e)
+                    still_open = True
+
+            release = self._order_unfilled_notional(row, live_info)
+
+            if dry:
+                # Simulated cancel
+                if release > 0:
+                    self._commit_spend(-release, wallet, persist=False)
+                cancelled_n += 1
+                log.info(
+                    "DRY_RUN CANCEL stale limit %s.. age=%.0fs release=$%.2f | %s",
+                    order_id[:12],
+                    age,
+                    release,
+                    title[:50],
+                )
+                self._append_cancel_fill(
+                    {
+                        "ts": _utc_now_iso(),
+                        "side": "CANCEL",
+                        "copy_ok": True,
+                        "copy_dry_run": True,
+                        "copy_notional": release,
+                        "order_id": order_id,
+                        "token_id": row.get("token_id"),
+                        "wallet": wallet,
+                        "title": title,
+                        "copy_error": "",
+                        "reason": "limit_ttl",
+                        "age_seconds": round(age, 1),
+                    }
+                )
+                continue
+
+            if not still_open:
+                # Already filled/cancelled elsewhere — drop tracking; if cancelled
+                # remotely, release remaining reserved budget.
+                status = ""
+                if isinstance(live_info, dict):
+                    status = str(
+                        live_info.get("status")
+                        or live_info.get("orderStatus")
+                        or live_info.get("state")
+                        or ""
+                    ).lower()
+                if status in ("canceled", "cancelled", "rejected", "failed") and release > 0:
+                    self._commit_spend(-release, wallet, persist=True)
+                log.info(
+                    "drop tracked order %s.. status=%s (no cancel needed)",
+                    order_id[:12],
+                    status or "closed",
+                )
+                continue
+
+            # Still open and past TTL → cancel on CLOB
+            try:
+                from py_clob_client_v2 import OrderPayload
+
+                client = self._client or self.build_client()
+                resp = client.cancel_order(OrderPayload(orderID=order_id))
+                if release > 0:
+                    self._commit_spend(-release, wallet, persist=True)
+                cancelled_n += 1
+                log.info(
+                    "CANCEL stale limit %s.. age=%.0fs release=$%.2f resp=%s | %s",
+                    order_id[:12],
+                    age,
+                    release,
+                    resp if not isinstance(resp, dict) else resp.get("status") or "ok",
+                    title[:50],
+                )
+                self._append_cancel_fill(
+                    {
+                        "ts": _utc_now_iso(),
+                        "side": "CANCEL",
+                        "copy_ok": True,
+                        "copy_dry_run": False,
+                        "copy_notional": release,
+                        "order_id": order_id,
+                        "token_id": row.get("token_id"),
+                        "wallet": wallet,
+                        "title": title,
+                        "copy_error": "",
+                        "reason": "limit_ttl",
+                        "age_seconds": round(age, 1),
+                        "copy_response": resp
+                        if isinstance(resp, (dict, str, int, float, bool, type(None)))
+                        else str(resp),
+                    }
+                )
+            except Exception as e:  # noqa: BLE001
+                log.warning("cancel %s failed: %s — keep tracking", order_id[:12], e)
+                kept.append(row)
+
+        if len(kept) != len(self._open_orders) or cancelled_n:
+            self._open_orders = kept
+            self._save_open_orders()
+        return cancelled_n
+
+    @staticmethod
     def _interpret_order_response(resp: Any, requested: float) -> tuple[bool, str, float]:
         """Return (ok, error, filled_notional). Prefer explicit fill evidence."""
         if resp is None:
@@ -921,6 +1254,9 @@ class LiveTrader:
         status = str(resp.get("status") or resp.get("orderStatus") or resp.get("state") or "").lower()
         if status in ("rejected", "canceled", "cancelled", "failed", "unmatched"):
             return False, f"order_status={status}", 0.0
+        # Resting GTC / open limit is accepted (capital reserved until fill/cancel)
+        if status in ("live", "open", "resting", "accepted", "pending", "untriggered"):
+            return True, "", requested
 
         def _as_units(raw: float) -> float:
             # Some CLOB fields are 6-decimal atomic; if absurdly large vs request, scale down.
@@ -982,31 +1318,82 @@ class LiveTrader:
             )
 
         book_ok, book_err, ask = self._ask_ok(token_id, leader_price)
+        use_limit_below = False
         if not book_ok:
-            log.info(
-                "SKIP BUY %s | %s | %s",
-                book_err,
-                token_id[:12],
-                title[:50],
-            )
-            return TradeResult(
-                ok=False,
-                dry_run=self.dry_run,
-                notional=notional,
-                token_id=token_id,
-                price_cap=price_cap,
-                error=book_err,
-                response={"ask": ask, "leader_price": leader_price},
-                wallet_budget=w_budget,
-                wallet_remaining=w_left,
-            )
+            if book_err == "book_unavailable":
+                return TradeResult(
+                    ok=False,
+                    dry_run=self.dry_run,
+                    notional=notional,
+                    token_id=token_id,
+                    price_cap=price_cap,
+                    error=book_err,
+                    response={"ask": ask, "leader_price": leader_price},
+                    wallet_budget=w_budget,
+                    wallet_remaining=w_left,
+                )
+            # ask_above_slippage (or similar): rest below leader instead of skipping
+            if self.slippage_mode == "limit_below" and str(book_err).startswith(
+                "ask_above_slippage"
+            ):
+                use_limit_below = True
+                price_cap = self._price_below_leader(leader_price)
+                log.info(
+                    "ASK high → LIMIT BELOW %.4f (leader=%.4f ask=%s) | %s",
+                    price_cap,
+                    leader_price,
+                    f"{ask:.4f}" if ask is not None else "?",
+                    title[:50],
+                )
+            else:
+                log.info(
+                    "SKIP BUY %s | %s | %s",
+                    book_err,
+                    token_id[:12],
+                    title[:50],
+                )
+                return TradeResult(
+                    ok=False,
+                    dry_run=self.dry_run,
+                    notional=notional,
+                    token_id=token_id,
+                    price_cap=price_cap,
+                    error=book_err,
+                    response={"ask": ask, "leader_price": leader_price},
+                    wallet_budget=w_budget,
+                    wallet_remaining=w_left,
+                )
 
         if self.dry_run or not self.enabled:
             # Simulate caps (wallet + daily) without persisting live spend
             self._commit_spend(notional, wallet, persist=False)
+            mode = "LIMIT_BELOW" if use_limit_below else "FAK"
+            order_id = ""
+            resting = False
+            if use_limit_below and self.cancel_unfilled_limits and self.limit_ttl_seconds > 0:
+                import uuid
+
+                order_id = f"dry-{uuid.uuid4().hex[:16]}"
+                resting = True
+                shares = (
+                    round(float(notional) / float(price_cap), 4) if price_cap > 0 else 0.0
+                )
+                self._track_open_order(
+                    order_id=order_id,
+                    token_id=token_id,
+                    wallet=wallet,
+                    notional=notional,
+                    price=float(price_cap),
+                    size=shares,
+                    title=title,
+                    dry_run=True,
+                )
             log.info(
-                "DRY_RUN BUY $%.2f (wallet_bud=$%.0f left=$%.0f day_left=$%.0f) token=%s.. | %s",
+                "DRY_RUN BUY %s $%.2f @%.4f (wallet_bud=$%.0f left=$%.0f day_left=$%.0f) "
+                "token=%s.. | %s",
+                mode,
                 notional,
+                price_cap,
                 w_budget,
                 max(0.0, w_left - notional),
                 self.remaining_daily_budget(),
@@ -1019,9 +1406,18 @@ class LiveTrader:
                 notional=notional,
                 token_id=token_id,
                 price_cap=price_cap,
-                response={"dry_run": True, "wallet_budget": w_budget},
+                response={
+                    "dry_run": True,
+                    "wallet_budget": w_budget,
+                    "order_style": "limit_below" if use_limit_below else "market_fak",
+                    "ask": ask,
+                    "leader_price": leader_price,
+                    "order_id": order_id,
+                },
                 wallet_budget=w_budget,
                 wallet_remaining=max(0.0, w_left - notional),
+                order_id=order_id,
+                resting=resting,
             )
 
         if not self.live_armed():
@@ -1039,6 +1435,7 @@ class LiveTrader:
         try:
             from py_clob_client_v2 import (
                 MarketOrderArgs,
+                OrderArgs,
                 OrderType,
                 PartialCreateOrderOptions,
                 Side,
@@ -1046,20 +1443,46 @@ class LiveTrader:
 
             client = self.build_client()
             # Re-check book immediately before posting (signal may have aged)
-            book_ok, book_err, ask = self._ask_ok(token_id, leader_price, client)
-            if not book_ok:
-                log.info("SKIP LIVE BUY %s | %s", book_err, title[:50])
-                return TradeResult(
-                    ok=False,
-                    dry_run=False,
-                    notional=notional,
-                    token_id=token_id,
-                    price_cap=price_cap,
-                    error=book_err,
-                    response={"ask": ask, "leader_price": leader_price},
-                    wallet_budget=w_budget,
-                    wallet_remaining=w_left,
-                )
+            book_ok2, book_err2, ask2 = self._ask_ok(token_id, leader_price, client)
+            if ask2 is not None:
+                ask = ask2
+            if not book_ok2:
+                if book_err2 == "book_unavailable" and self.require_book:
+                    log.info("SKIP LIVE BUY %s | %s", book_err2, title[:50])
+                    return TradeResult(
+                        ok=False,
+                        dry_run=False,
+                        notional=notional,
+                        token_id=token_id,
+                        price_cap=price_cap,
+                        error=book_err2,
+                        response={"ask": ask, "leader_price": leader_price},
+                        wallet_budget=w_budget,
+                        wallet_remaining=w_left,
+                    )
+                if self.slippage_mode == "limit_below" and str(book_err2).startswith(
+                    "ask_above_slippage"
+                ):
+                    use_limit_below = True
+                    price_cap = self._price_below_leader(leader_price)
+                elif not book_ok2 and self.slippage_mode != "limit_below":
+                    log.info("SKIP LIVE BUY %s | %s", book_err2, title[:50])
+                    return TradeResult(
+                        ok=False,
+                        dry_run=False,
+                        notional=notional,
+                        token_id=token_id,
+                        price_cap=price_cap,
+                        error=book_err2,
+                        response={"ask": ask, "leader_price": leader_price},
+                        wallet_budget=w_budget,
+                        wallet_remaining=w_left,
+                    )
+            else:
+                # Book improved — prefer immediate FAK at leader+slip
+                use_limit_below = False
+                price_cap = self._price_cap(leader_price)
+
             try:
                 tick = client.get_tick_size(token_id)
             except Exception:
@@ -1068,8 +1491,96 @@ class LiveTrader:
                 neg_risk = bool(client.get_neg_risk(token_id))
             except Exception:
                 neg_risk = False
+            options = PartialCreateOrderOptions(tick_size=str(tick), neg_risk=neg_risk)
+
+            if use_limit_below:
+                # Resting GTC buy below leader fill — wait for better price
+                limit_px = float(price_cap)
+                shares = round(float(notional) / limit_px, 4) if limit_px > 0 else 0.0
+                if shares < 0.01:
+                    return TradeResult(
+                        ok=False,
+                        dry_run=False,
+                        notional=notional,
+                        token_id=token_id,
+                        price_cap=limit_px,
+                        error="limit_size_too_small",
+                        wallet_budget=w_budget,
+                        wallet_remaining=w_left,
+                    )
+                ot = self._resolve_order_type(self.limit_order_type_name, "GTC")
+                args = OrderArgs(
+                    token_id=str(token_id),
+                    price=limit_px,
+                    size=float(shares),
+                    side=Side.BUY,
+                )
+                resp = client.create_and_post_order(
+                    order_args=args,
+                    options=options,
+                    order_type=ot,
+                )
+                ok, err, filled = self._interpret_order_response(resp, notional)
+                if not ok:
+                    log.warning("LIVE LIMIT BUY rejected: %s resp=%s", err, resp)
+                    return TradeResult(
+                        ok=False,
+                        dry_run=False,
+                        notional=notional,
+                        token_id=token_id,
+                        price_cap=limit_px,
+                        response=resp,
+                        error=err,
+                        wallet_budget=w_budget,
+                        wallet_remaining=w_left,
+                    )
+                self._commit_spend(filled, wallet, persist=True)
+                order_id = self._extract_order_id(resp)
+                resting = self._response_is_resting(resp)
+                if (
+                    resting
+                    and order_id
+                    and self.cancel_unfilled_limits
+                    and self.limit_ttl_seconds > 0
+                ):
+                    self._track_open_order(
+                        order_id=order_id,
+                        token_id=token_id,
+                        wallet=wallet,
+                        notional=filled,
+                        price=limit_px,
+                        size=shares,
+                        title=title,
+                        dry_run=False,
+                    )
+                log.info(
+                    "LIVE LIMIT BUY $%.2f @%.4f (below leader %.4f) resting=%s day_spent=$%.0f | %s",
+                    filled,
+                    limit_px,
+                    leader_price,
+                    resting,
+                    self._spent_day,
+                    title[:50],
+                )
+                out_resp = resp if isinstance(resp, dict) else {"raw": resp}
+                if isinstance(out_resp, dict):
+                    out_resp = {**out_resp, "order_style": "limit_below", "resting": resting}
+                return TradeResult(
+                    ok=True,
+                    dry_run=False,
+                    notional=filled,
+                    token_id=token_id,
+                    price_cap=limit_px,
+                    response=out_resp,
+                    wallet_budget=w_budget,
+                    wallet_remaining=max(0.0, w_left - filled),
+                    order_id=order_id,
+                    resting=resting,
+                )
 
             ot = OrderType.FAK if self.order_type_name == "FAK" else OrderType.FOK
+            if self.order_type_name not in ("FAK", "FOK"):
+                ot = self._resolve_order_type(self.order_type_name, "FAK")
             args = MarketOrderArgs(
                 token_id=str(token_id),
                 amount=float(notional),
@@ -1077,7 +1588,6 @@ class LiveTrader:
                 price=float(price_cap),
                 order_type=ot,
             )
-            options = PartialCreateOrderOptions(tick_size=str(tick), neg_risk=neg_risk)
             resp = client.create_and_post_market_order(
                 order_args=args,
                 options=options,

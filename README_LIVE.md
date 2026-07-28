@@ -29,10 +29,15 @@ cp .env.example .env
   "per_wallet_max_pct": 0.40,
   "dynamic_sizing": true,
   "copy_sells": true,
-  "max_slippage_cents": 0,
+  "max_slippage_cents": 3,
+  "slippage_mode": "limit_below",
+  "undercut_cents": 1,
+  "limit_ttl_seconds": 300,
+  "cancel_unfilled_limits": true,
   "require_live_confirm": true,
   "spend_state_path": "state/spend_state.json",
-  "order_type": "FAK"
+  "order_type": "FAK",
+  "limit_order_type": "GTC"
 }
 ```
 
@@ -45,8 +50,13 @@ cp .env.example .env
 | `max_notional_pct` | 单笔 ≈ bankroll × 10%（约 $10） |
 | `wallet_budget_cap` | 按跟单钱包拆份额 |
 | `per_wallet_max_pct` | 单钱包最多占可部署资金 40% |
-| `max_slippage_cents` | 买/卖相对对方价容差（默认 **3¢**） |
-| `check_book` | **`true`**=下单前读盘口；ask 高于对方价+滑点则跳过买入 |
+| `max_slippage_cents` | 买盘相对对方价容差（默认 **3¢**）：ask ≤ 对方价+容差 → FAK 追单 |
+| `slippage_mode` | ask 超容差时：`limit_below`（默认）挂低于对方价的 GTC；`skip`=旧行为直接跳过 |
+| `undercut_cents` | `limit_below` 时买入限价 = 对方成交价 − N¢（默认 **1**） |
+| `limit_ttl_seconds` | 限价单未成交超过该秒数则撤单（默认 **300**=5 分钟；`0`=永不撤） |
+| `cancel_unfilled_limits` | 是否启用超时撤单（默认 **true**） |
+| `limit_order_type` | 挂单类型（默认 **GTC**） |
+| `check_book` | **`true`**=下单前读盘口；超滑点按 `slippage_mode` 处理 |
 | `require_book` | `true` 时盘口拉取失败也跳过；默认 `false`（失败则仍用限价尝试） |
 | `signal_min_notional` | 对方单笔门槛（默认 **100**） |
 | `max_notional_pct` | 单笔 ≈ bankroll × **5%**（约 $5） |
